@@ -1,0 +1,110 @@
+# The desktop and pkill share the kernel's task table. A restart recipe
+# belongs to a task ID and is dropped with that task's other resources.
+$once
+global(_): mo_task_recipes
+
+mo_task_spawn(r): program args label [
+    mo_find(found): program args
+    if(_): {found = null} [ return(r): -1 ]
+    mo_unbuilt(bad): found
+    if(_): {bad != 0} [ return(r): -1 ]
+    at(path): found 0
+    at(runtime): found 3
+    if(_): {runtime = 3} [
+        # mo_find replaced the executable with Russia and prepended
+        # the original program path to its arguments.
+        at(cooked): found 1
+        at(path): cooked 0
+    ]
+    bl_clean(path): path
+    mo_task_start(r): path args label found
+]
+
+mo_task_start(r): path args label found [
+    at(argv): found 1
+    at(bytes): found 2
+    k_spawn(r): bytes argv label
+    if(_): {r >= 0} [
+        vec(recipe): ""
+        push(_): recipe path
+        push(_): recipe args
+        push(_): recipe label
+        btput(_): mo_task_recipes r recipe
+    ]
+]
+
+mo_task_live(r): row [
+    at(state): row 2
+    set(r): {state = "run" || state = "wait"}
+]
+
+mo_task_manageable(r): row self [
+    at(id): row 0
+    at(label): row 1
+    str_find(service): label "daemon:" 0
+    set(r): {mo_role = "ted" && id > 0 && id != self && service != 0}
+]
+
+# Same columns as tasks(), plus whether stop and restart are available.
+sys_task_list(r): args [
+    vec(r): ""
+    k_task(self):
+    k_tasks(rows):
+    len(n): rows
+    set(i): 0
+    while(_): {i < n} [
+        at(row): rows i
+        mo_task_live(live): row
+        if(_): live [
+            at(id): row 0
+            mo_task_manageable(stop): row self
+            bthas(recipe): mo_task_recipes id
+            push(_): row stop
+            push(_): row {stop && recipe}
+            push(_): r row
+        ]
+        add(i): i 1
+    ]
+]
+
+# Return 0 for stop, the new ID for restart, and -1 on failure.
+sys_task_control(r): args [
+    set(r): -1
+    len(n): args
+    if(_): {mo_role != "ted" || n != 2} [ return(r): r ]
+    at(id): args 0
+    typeof(kind): id
+    at(action): args 1
+    if(_): {kind != "integer" || (action != "stop" && action != "restart")} [ return(r): r ]
+    k_task(self):
+    k_tasks(rows):
+    len(n): rows
+    set(i): 0
+    while(_): {i < n} [
+        at(row): rows i
+        at(pid): row 0
+        if(_): {pid = id} [
+            mo_task_live(live): row
+            mo_task_manageable(allowed): row self
+            if(_): {live = false || allowed = false} [ return(r): r ]
+            if(_): {action = "stop"} [
+                k_kill(r): id
+                return(r): r
+            ]
+            btget(recipe): mo_task_recipes id
+            if(_): {recipe = null} [ return(r): r ]
+            at(path): recipe 0
+            at(argv): recipe 1
+            at(label): recipe 2
+            # Resolve and load the same executable before ending the old task.
+            mo_find(found): path argv
+            if(_): {found = null} [ return(r): r ]
+            mo_unbuilt(bad): found
+            if(_): {bad != 0} [ return(r): r ]
+            k_kill(stopped): id
+            if(_): {stopped = 0} [ mo_task_start(r): path argv label found ]
+            return(r): r
+        ]
+        add(i): i 1
+    ]
+]

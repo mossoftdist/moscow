@@ -1,0 +1,24 @@
+# Declarative UNO subset. Match the entire tree before using any field.
+# Never evaluate a definition as commands or feed broken text to decode.
+$once
+$include "../../libs/strings.su"
+
+kh_name(r): name [
+    re_test(r): "^[A-Za-z0-9][A-Za-z0-9_-]{0,30}$" name
+]
+
+kh_tree(r): memory file [
+    kh_tree_mode(r): memory file "32"
+]
+
+kh_tree_mode(r): memory file bits [
+    concat(r): "KHV{cpu=CPU{cores=1,bits=" bits "},ram=RAM{mib=" memory "},boot=ROM{file=`" file "`},serial=UART{port=1016}}"
+]
+
+kh_parse(r): text [
+    typeof(kind): text
+    if(_): {kind != "string"} [ return(r): null ]
+    str_trim(text): text
+    re_find(parts): "^KHV[{]cpu=CPU[{]cores=1,bits=(16|32|64)[}],ram=RAM[{]mib=([1-9]|[1-9][0-9]|[1-4][0-9][0-9]|50[0-9]|51[0-2])[}],boot=ROM[{]file=`([A-Za-z0-9][A-Za-z0-9_-]{0,30}[.]bin)`[}],serial=UART[{]port=1016[}][}]$" text
+    set(r): parts
+]

@@ -1,0 +1,235 @@
+# Moscow service control. The task table is authoritative, so an exited
+# daemon never leaves a stale PID file.
+$once
+global(_): mo_crond_task mo_ntpd_task mo_ntp_port
+global(_): mo_dnsd_task mo_dnsd_port mo_dnsd_forward
+
+mo_daemon_name_ok(r): name [
+    re_test(r): "^[a-z][a-z0-9-]{0,15}$" name
+]
+
+mo_daemon_task(r): name [
+    set(r): -1
+    concat(label): "daemon:" name
+    k_tasks(tasks):
+    len(n): tasks
+    set(i): 0
+    while(_): {i < n} [
+        at(task): tasks i
+        at(actual): task 1
+        at(state): task 2
+        if(_): {actual = label && (state = "run" || state = "wait")} [
+            at(r): task 0
+            return(r): r
+        ]
+        add(i): i 1
+    ]
+]
+
+# Include installed but stopped services and active services whose
+# executable was removed. The PID comes from the live task table.
+sys_service_list(r): args [
+    btree(services):
+    mo_fs(fs):
+    set(installed): false
+    if(_): {fs != null} [ bl_is_dir(installed): fs "/bin/daemons" ]
+    if(_): installed [
+        bl_list(names): fs "/bin/daemons"
+        if(_): {names != null} [
+            len(n): names
+            set(i): 0
+            while(_): {i < n} [
+                at(file): names i
+                concat(path): "/bin/daemons/" file
+                bl_is_dir(directory): fs path
+                re_replace(name): "\\.ru$" file ""
+                mo_daemon_name_ok(valid): name
+                if(_): {valid && directory = false} [ btput(_): services name -1 ]
+                add(i): i 1
+            ]
+        ]
+    ]
+    k_tasks(tasks):
+    len(n): tasks
+    set(i): 0
+    while(_): {i < n} [
+        at(row): tasks i
+        at(label): row 1
+        str_find(service): label "daemon:" 0
+        mo_task_live(live): row
+        if(_): {live && service = 0} [
+            len(size): label
+            slice(name): label 7 {size - 7}
+            mo_daemon_name_ok(valid): name
+            if(_): valid [
+                at(id): row 0
+                btput(_): services name id
+            ]
+        ]
+        add(i): i 1
+    ]
+    btrange(r): services
+]
+
+mo_daemon_start(r): name [
+    mo_daemon_task(r): name
+    if(_): {r >= 0} [ return(r): r ]
+    mo_fs(fs):
+    if(_): {fs = null} [ return(r): -1 ]
+    concat(path): "/bin/daemons/" name
+    bl_exists(found): fs path
+    if(_): {found = false} [
+        concat(path): path ".ru"
+        bl_exists(found): fs path
+    ]
+    if(_): {found = false} [
+        concat(message): "daemon: " name " is not installed in /bin/daemons"
+        bl_err(_): message
+        return(r): -1
+    ]
+    bl_read_bytes(bytes): fs path
+    typeof(kind): bytes
+    if(_): {kind != "vector"} [
+        bl_err(_): "daemon: could not read executable"
+        return(r): -1
+    ]
+    vec(args): ""
+    mo_is_elf(elf): bytes
+    if(_): elf [ push(_): args path ]
+    concat(label): "daemon:" name
+    k_spawn(r): bytes args label
+    if(_): {r < 0} [ bl_err(_): "daemon: could not create task" ]
+    elif(_): {name = "round"} [ set(mo_round_task): r ]
+    elif(_): {name = "crond"} [ set(mo_crond_task): r ]
+    elif(_): {name = "ntpd"} [
+        ntp_close(_):
+        set(mo_ntpd_task): r
+    ]
+    elif(_): {name = "dnsd"} [
+        dnsd_close(_):
+        set(mo_dnsd_task): r
+    ]
+]
+
+sys_daemon(r): args [
+    set(r): -1
+    if(_): {mo_role != "ted"} [
+        bl_err(_): "daemon: master admin required"
+        return(r): r
+    ]
+    len(n): args
+    if(_): {n != 1} [
+        bl_err(_): "usage: daemon(r): \"name start|stop|restart|status\""
+        return(r): r
+    ]
+    at(command): args 0
+    typeof(kind): command
+    if(_): {kind != "string"} [ return(r): r ]
+    str_trim(command): command
+    re_find(parts): "^([^ \t]+)[ \t]+([^ \t]+)$" command
+    if(_): {parts = null} [
+        bl_err(_): "usage: daemon(r): \"name start|stop|restart|status\""
+        return(r): r
+    ]
+    at(name): parts 1
+    at(action): parts 2
+    mo_daemon_name_ok(valid): name
+    if(_): {valid = false} [
+        bl_err(_): "daemon: invalid name"
+        return(r): r
+    ]
+    if(_): {action != "start" && action != "stop" && action != "restart" && action != "status"} [
+        bl_err(_): "daemon: expected start, stop, restart or status"
+        return(r): r
+    ]
+    mo_daemon_task(id): name
+    if(_): {action = "stop" || action = "restart"} [
+        if(_): {id >= 0} [
+            k_kill(stopped): id
+            if(_): {stopped < 0} [ return(r): r ]
+            if(_): {id = mo_crond_task} [ set(mo_crond_task): null ]
+            if(_): {id = mo_ntpd_task} [
+                ntp_close(_):
+                set(mo_ntpd_task): null
+            ]
+            if(_): {id = mo_dnsd_task} [
+                dnsd_close(_):
+                set(mo_dnsd_task): null
+            ]
+        ]
+        set(id): -1
+    ]
+    if(_): {action = "start" || action = "restart"} [
+        mo_daemon_start(id): name
+        if(_): {id < 0} [ return(r): r ]
+    ]
+    set(r): id
+    if(_): {action = "stop"} [ set(r): 0 ]
+    if(_): {id < 0} [
+        concat(message): name " is stopped"
+    ]
+    else(_): [
+        str_from_int(pid): id
+        concat(message): name " is running (task " pid ")"
+    ]
+    print(_): message
+]
+
+# One name per line, with optional # comments. A failed service does
+# not prevent the console from starting.
+mo_daemon_boot(r): [
+    set(r): 0
+    mo_fs(fs):
+    if(_): {fs = null} [ return(r): r ]
+    bl_exists(have): fs "/etc/daemons.conf"
+    if(_): {have = false} [ return(r): r ]
+    bl_read_text(config): fs "/etc/daemons.conf"
+    if(_): {config = null} [ return(r): r ]
+    str_split(lines): config "\n"
+    len(n): lines
+    set(i): 0
+    while(_): {i < n} [
+        at(line): lines i
+        re_replace(name): "#.*$" line ""
+        str_trim(name): name
+        mo_daemon_name_ok(valid): name
+        if(_): valid [
+            mo_daemon_start(id): name
+            if(_): {id >= 0} [ add(r): r 1 ]
+        ]
+        elif(_): {name != ""} [
+            bl_err(_): "daemons.conf: expected one daemon name per line"
+        ]
+        add(i): i 1
+    ]
+]
+
+# Only the managed cron task may run the system crontab, including while
+# the console is logged in as an ordinary user.
+sys_cron_scan(r): args [
+    k_task(id):
+    if(_): {id != mo_crond_task} [ return(r): -1 ]
+    mo_fs(fs):
+    if(_): {fs = null} [ return(r): -1 ]
+    bl_read_text(source): fs "/etc/crontab.su"
+    if(_): {source = null} [ return(r): 0 ]
+    str_trim(source): source
+    if(_): {source = ""} [ return(r): 0 ]
+    bl_exists(installed): fs "/bin/ussr"
+    if(_): {installed = false} [
+        bl_err(_): "crond: /bin/ussr is required"
+        return(r): 127
+    ]
+    bl_read_bytes(runtime): fs "/bin/ussr"
+    at(previous): args 0
+    at(current): args 1
+    str_from_int(before): previous
+    str_from_int(after): current
+    concat(window): before ":" after
+    vec(argv): ""
+    push(_): argv "/bin/ussr"
+    push(_): argv "--cron-window"
+    push(_): argv window
+    push(_): argv "/etc/crontab.su"
+    mo_exec_program(r): runtime argv
+]

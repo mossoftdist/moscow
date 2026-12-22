@@ -1,0 +1,1830 @@
+# moscow.su - Moscow, the USSR amd64 kernel.
+#
+# The boot loader (arch/amd64/boot.nasm) puts the machine in long mode
+# and starts the NASM USSR runtime (arch/amd64/ussr_rt.nasm), which runs
+# this program, compiled to moscow.ru, as the first process. Moscow
+# reports the machine, mounts its root file system - the first Belarus
+# file system on the disks (src/belarus) - and then runs the shell,
+# rush.ru, from the boot image, again whenever it fails. When the
+# shell exits normally (Ctrl-D) the machine halts. Rush executes commands
+# with the NASM runtime and uses /bin/ussr for entries that need a compiler.
+#
+# Moscow is also the file system's keeper: it takes the file commands
+# over with k_syscall, so in the shell ls, cat, readfile, writefile,
+# file_exists, list_dir, is_dir, make_dir, remove_file and the handle
+# calls (open_file, read_line, read_file, write_file, close_file) work on
+# the root file system, run starts a program of /bin - or a .su source,
+# through russia.ru - and install starts the installer (/bin/install.ru). A kernel command runs in the calling
+# program's memory and keeps nothing between calls but the root's device
+# and first sector: it mounts the file system each time.
+#
+#     make -f moscow.mk               # builds moscow.img, ussr.img and ussr.iso
+#     sh src/moscow/run.sh            # boots ussr.img in QEMU
+#
+# The k_* commands are the runtime's kernel services; src/moscow/README.md
+# lists them.
+$include "../belarus/belarus.su"
+$include "net.su"
+$include "dns.su"
+$include "dhcp.su"
+$include "../murmansk/murmansk.su"
+$include "tls.su"
+$include "gui.su"
+$include "devices.su"
+$include "linux.su"
+$include "china.su"
+$include "accounts.su"
+$include "processes.su"
+$include "khv/engine.su"
+$include "daemons/manager.su"
+$include "daemons/ntp.su"
+$include "daemons/dns_service.su"
+
+global(_): mo_dev mo_base mo_files mo_cwd
+
+mo_kb(r): bytes [
+    str_trunc(kb): {bytes / 1024}
+    str_from_int(r): kb
+    concat(r): r " KiB"
+]
+
+# The root file system: the first Belarus file system on the disks.
+mo_find_root(r): [
+    set(r): false
+    set(mo_dev): ""
+    set(mo_base): -1
+    bdevices(devs):
+    len(n): devs
+    # booted from a CD, its image is the root, whatever else is on the disks
+    set(pass): 0
+    while(_): {pass < 2} [
+        set(i): 0
+        while(_): {i < n} [
+            at(d): devs i
+            at(dev): d 0
+            at(model): d 4
+            if(_): {pass = 1 || model = "USSR live CD"} [
+                bl_locate(base): dev 0
+                if(_): {base >= 0} [
+                    set(mo_dev): dev
+                    set(mo_base): base
+                    set(r): true
+                    return(r): r
+                ]
+            ]
+            set(i): {i + 1}
+        ]
+        set(pass): {pass + 1}
+    ]
+]
+
+# the root, mounted for one command, or null
+mo_fs(r): [
+    set(r): null
+    if(_): {mo_base < 0} [
+        bl_err(_): "no root file system"
+        return(r): r
+    ]
+    bl_mount(r): mo_dev mo_base
+    if(_): {r != null && mo_user != null} [ btput(_): r "new_owner" mo_user ]
+]
+
+# argument i of a kernel command, or def
+mo_arg(r): a i def [
+    set(r): def
+    len(n): a
+    if(_): {i < n} [ at(r): a i ]
+]
+
+mo_sync(r): fs [
+    set(r): 0
+    btget(dirty): fs "dirty"
+    if(_): dirty [ bl_sync(r): fs ]
+]
+
+# --- the kernel's commands: each gets its arguments as one vector
+
+sys_ls(r): a [
+    set(r): null
+    mo_arg(path): a 0 "/"
+    bl_clean(clean): path
+    if(_): {clean = "/dev"} [
+        mo_dev_list(r):
+        len(n): r
+        set(i): 0
+        while(_): {i < n} [
+            at(name): r i
+            print(_): name
+            set(i): {i + 1}
+        ]
+        return(r): r
+    ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    bl_is_dir(directory): fs path
+    set(mask): 0
+    if(_): directory [ set(mask): 5 ]
+    account_access(ok): fs path mask
+    if(_): {ok = false} [ return(r): r ]
+    bl_cmd_ls(st): fs path
+    if(_): {st = 0} [
+        bl_is_dir(d): fs path
+        if(_): d [ bl_list(r): fs path ]
+        else(_): [ bl_clean(r): path ]
+    ]
+]
+
+sys_tree(r): a [
+    set(r): 0
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    mo_arg(path): a 0 "/"
+    if(_): {mo_role = "ted"} [ bl_cmd_tree(r): fs path return(r): r ]
+    bl_walk(entries): fs path
+    len(n): entries
+    set(i): 0
+    while(_): {i < n} [
+        at(entry): entries i
+        at(file): entry 0
+        account_access(ok): fs file 0
+        if(_): ok [ print(_): file ]
+        set(i): {i + 1}
+    ]
+]
+
+sys_cat(r): a [
+    set(r): null
+    mo_arg(path): a 0 ""
+    bl_clean(clean): path
+    mo_dev_kind(kind): clean
+    if(_): {kind > 0} [
+        mo_dev_read(r): kind a
+        if(_): {r != null} [ print_raw(_): r ]
+        return(r): r
+    ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    account_access(ok): fs path 4
+    if(_): {ok = false} [ return(r): r ]
+    bl_read_text(r): fs path
+    typeof(tr): r
+    if(_): {tr = "string"} [ print_raw(_): r ]
+]
+
+sys_readfile(r): a [
+    set(r): null
+    mo_arg(path): a 0 ""
+    bl_clean(clean): path
+    mo_dev_kind(kind): clean
+    if(_): {kind > 0} [ mo_dev_read(r): kind a return(r): r ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    account_access(ok): fs path 4
+    if(_): {ok = false} [ return(r): r ]
+    bl_exists(e): fs path
+    if(_): e [ bl_read_text(r): fs path ]
+]
+
+sys_read_bytes(r): a [
+    set(r): null
+    mo_arg(path): a 0 ""
+    bl_clean(clean): path
+    mo_dev_kind(kind): clean
+    if(_): {kind > 0} [
+        mo_dev_read(data): kind a
+        if(_): {data != null} [ text_bytes(r): data ]
+        return(r): r
+    ]
+    mo_fs(fs):
+    if(_): {fs = null} [ return(r): r ]
+    account_access(ok): fs path 4
+    if(_): {ok = false} [ return(r): r ]
+    bl_exists(e): fs path
+    if(_): e [ bl_read_bytes(r): fs path ]
+]
+
+# The hosted write_bytes command reports the byte count.
+sys_write_bytes(r): a [
+    set(r): -1
+    mo_arg(bytes): a 1 null
+    typeof(t): bytes
+    if(_): {t != "vector"} [ return(r): r ]
+    sys_writefile(st): a
+    if(_): {st = 0} [ len(r): bytes ]
+]
+
+sys_writefile(r): a [
+    set(r): -1
+    mo_arg(path): a 0 ""
+    bl_clean(clean): path
+    mo_dev_kind(kind): clean
+    if(_): {kind > 0} [
+        if(_): {kind <= MO_DEV_ZERO} [
+            mo_arg(data): a 1 ""
+            mo_dev_discard(written): data
+            if(_): {written >= 0} [ set(r): 0 ]
+        ]
+        return(r): r
+    ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    mo_arg(text): a 1 ""
+    account_mutate(ok): fs path false
+    if(_): {ok = false} [ return(r): r ]
+    bl_clean(p): path
+    bl_parent(up): p
+    bl_mkdirs(_): fs up
+    typeof(tt): text
+    if(_): {tt = "vector"} [ bl_write_bytes(r): fs path text ]
+    else(_): [ bl_write_text(r): fs path text ]
+    mo_sync(_): fs
+]
+
+sys_file_exists(r): a [
+    set(r): false
+    mo_arg(path): a 0 ""
+    bl_clean(clean): path
+    mo_dev_kind(kind): clean
+    if(_): {kind > 0 || clean = "/dev"} [ return(r): true ]
+    mo_is_dev(raw): clean
+    if(_): raw [
+        bsize(b): clean
+        return(r): {b >= 0}
+    ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    account_access(ok): fs path 0
+    if(_): {ok = false} [ return(r): r ]
+    bl_exists(r): fs path
+]
+
+# is_dir(n): path -> 1 for a directory, else 0, as the hosted ussr
+sys_is_dir(r): a [
+    set(r): 0
+    mo_arg(path): a 0 ""
+    bl_clean(clean): path
+    if(_): {clean = "/dev"} [ return(r): 1 ]
+    mo_is_dev(raw): clean
+    if(_): raw [ return(r): 0 ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    account_access(ok): fs path 0
+    if(_): {ok = false} [ return(r): r ]
+    bl_is_dir(d): fs path
+    if(_): d [ set(r): 1 ]
+]
+
+sys_list_dir(r): a [
+    set(r): null
+    mo_arg(path): a 0 "/"
+    bl_clean(clean): path
+    if(_): {clean = "/dev"} [ mo_dev_list(r): return(r): r ]
+    mo_is_dev(raw): clean
+    if(_): raw [ return(r): r ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    account_access(ok): fs path 5
+    if(_): {ok = false} [ return(r): r ]
+    bl_list(names): fs path
+    typeof(tn): names
+    if(_): {tn != "vector"} [ return(r): r ]
+    # folders end with "/", as the hosted ussr gives them
+    vec(r): ""
+    set(found_dev): false
+    len(n): names
+    set(i): 0
+    while(_): {i < n} [
+        at(name): names i
+        concat(full): path "/" name
+        bl_is_dir(d): fs full
+        if(_): {clean = "/" && name = "dev"} [ set(d): true set(found_dev): true ]
+        if(_): d [ concat(name): name "/" ]
+        push(_): r name
+        set(i): {i + 1}
+    ]
+    if(_): {clean = "/" && found_dev = false} [ push(_): r "dev/" ]
+]
+
+sys_make_dir(r): a [
+    set(r): -1
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    mo_arg(path): a 0 ""
+    account_mutate(ok): fs path true
+    if(_): {ok = false} [ return(r): r ]
+    bl_mkdirs(r): fs path
+    mo_sync(_): fs
+]
+
+# cd(r): path -> 0, or 1 when it is not a directory: the folder getcwd
+# answers (file commands take absolute paths; programs such as Tver
+# build theirs from getcwd)
+sys_cd(r): a [
+    set(r): 1
+    mo_arg(path): a 0 "/"
+    typeof(tp): path
+    if(_): {tp != "string"} [ return(r): r ]
+    byte(b0): path 0
+    if(_): {b0 != 47} [
+        set(base): mo_cwd
+        if(_): {base = null} [ set(base): "/" ]
+        concat(path): base "/" path
+    ]
+    bl_clean(path): path
+    if(_): {path = "/dev"} [
+        set(mo_cwd): path
+        return(r): 0
+    ]
+    mo_is_dev(raw): path
+    if(_): raw [ return(r): r ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    account_access(ok): fs path 1
+    if(_): {ok = false} [ return(r): r ]
+    bl_is_dir(d): fs path
+    if(_): d [
+        set(mo_cwd): path
+        set(r): 0
+    ]
+]
+
+# getcwd(s): -> the folder cd went to, "/" at first
+sys_getcwd(r): a [
+    set(r): mo_cwd
+    if(_): {r = null} [ set(r): "/" ]
+]
+
+# copy_file(r): from to -> 0, or 1 when it failed (the hosted ussr's)
+sys_copy_file(r): a [
+    set(r): 1
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    mo_arg(from): a 0 ""
+    mo_arg(to): a 1 ""
+    account_mutate(ok): fs to false
+    if(_): {ok = false} [ return(r): r ]
+    account_access(readable): fs from 4
+    if(_): {readable = false} [ return(r): r ]
+    bl_exists(e): fs from
+    if(_): {e = false} [ return(r): r ]
+    bl_is_dir(d): fs from
+    if(_): d [ return(r): r ]
+    bl_read_bytes(bytes): fs from
+    typeof(tb): bytes
+    if(_): {tb != "vector"} [ return(r): r ]
+    bl_write_bytes(st): fs to bytes
+    mo_sync(_): fs
+    if(_): {st = 0} [ set(r): 0 ]
+]
+
+# remove_dir(r): path -> 0, or 1 (not an empty directory)
+sys_remove_dir(r): a [
+    set(r): 1
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    mo_arg(path): a 0 ""
+    account_mutate(ok): fs path true
+    if(_): {ok = false} [ return(r): r ]
+    bl_is_dir(d): fs path
+    if(_): {d = false} [ return(r): r ]
+    bl_remove(st): fs path
+    mo_sync(_): fs
+    if(_): {st = 0} [ set(r): 0 ]
+]
+
+sys_remove_file(r): a [
+    set(r): -1
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    mo_arg(path): a 0 ""
+    account_mutate(ok): fs path true
+    if(_): {ok = false} [ return(r): r ]
+    bl_remove(r): fs path
+    mo_sync(_): fs
+]
+
+sys_df(r): a [
+    set(r): 0
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    concat(m): "root: " mo_dev
+    print(_): m
+    bl_cmd_info(r): fs
+]
+
+sys_fsck(r): a [
+    set(r): -1
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    bl_fsck(r): fs
+]
+
+# --- files by handle, as the hosted ussr has them: open_file gives a
+# number, read_line, read_file and write_file use it, close_file ends it.
+# Reading takes the file's text when it is opened; what is written is
+# kept until close, except exclusive binary writes, which write in place.
+# mo_files maps each handle to its path, access mode and write state.
+# "next" is the next handle.
+
+mo_file(r): h [
+    set(r): null
+    typeof(th): h
+    if(_): {th != "integer"} [ return(r): r ]
+    bthas(has): mo_files h
+    if(_): has [ btget(r): mo_files h ]
+]
+
+# open_file(h): path [mode] -> a handle, or -1 (no such file to read)
+sys_open_file(r): a [
+    set(r): -1
+    mo_arg(path): a 0 ""
+    mo_arg(mode): a 1 "r"
+    typeof(tp): path
+    typeof(tm): mode
+    if(_): {tp != "string" || tm != "string" || path = ""} [ return(r): r ]
+    bl_clean(clean): path
+    mo_dev_kind(kind): clean
+    if(_): {kind > 0} [ mo_dev_open(r): kind mode return(r): r ]
+    mo_dev_namespace(virtual): clean
+    if(_): virtual [ return(r): r ]
+    str_find(w): mode "w" 0
+    str_find(ap): mode "a" 0
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree" || path = ""} [ return(r): r ]
+    if(_): {w >= 0 || ap >= 0} [
+        account_mutate(ok): fs path false
+        if(_): {ok = false} [ return(r): r ]
+    ]
+    if(_): {w < 0} [
+        account_access(ok): fs path 4
+        if(_): {ok = false} [ return(r): r ]
+    ]
+    bl_is_dir(d): fs path
+    if(_): d [ return(r): r ]
+    set(exclusive): {mode = "wbx"}
+    if(_): exclusive [
+        bl_exists(exists): fs path
+        if(_): exists [ return(r): r ]
+        bl_create(ino): fs path "f"
+        if(_): {ino = 0} [ return(r): r ]
+        mo_sync(saved): fs
+        if(_): {saved != 0} [ return(r): r ]
+    ]
+    set(text): ""
+    if(_): {w < 0} [
+        bl_exists(e): fs path
+        if(_): e [ bl_read_text(text): fs path ]
+        elif(_): {ap < 0} [ return(r): r ]
+    ]
+    btget(r): mo_files "next"
+    btput(_): mo_files "next" {r + 1}
+    btree(f):
+    btput(_): f "path" path
+    btput(_): f "write" {w >= 0 || ap >= 0}
+    btput(_): f "text" text
+    btput(_): f "pos" 0
+    btput(_): f "changed" {w >= 0}
+    btput(_): f "exclusive" exclusive
+    btput(_): mo_files r f
+]
+
+# read_line(s): h -> the next line without its LF (or CR LF), null at
+# the end
+sys_read_line(r): a [
+    set(r): null
+    mo_arg(h): a 0 -1
+    mo_file(f): h
+    typeof(tf): f
+    if(_): {tf != "btree"} [ return(r): r ]
+    btget(kind): f "device" 0
+    if(_): {kind > 0} [ return(r): r ]
+    btget(text): f "text"
+    btget(pos): f "pos"
+    len(n): text
+    if(_): {pos >= n} [ return(r): r ]
+    str_find(nl): text "\n" pos
+    set(next): {nl + 1}
+    if(_): {nl < 0} [
+        set(nl): n
+        set(next): n
+    ]
+    slice(r): text pos {nl - pos}
+    len(k): r
+    if(_): {k > 0} [
+        byte(last): r {k - 1}
+        if(_): {last = 13} [ slice(r): r 0 {k - 1} ]
+    ]
+    btput(_): f "pos" next
+]
+
+# read_file(s): h [n] -> the rest of the file, or its next n bytes
+sys_read_file(r): a [
+    set(r): null
+    mo_arg(h): a 0 -1
+    mo_file(f): h
+    typeof(tf): f
+    if(_): {tf != "btree"} [ return(r): r ]
+    btget(kind): f "device" 0
+    if(_): {kind > 0} [
+        btget(read): f "read"
+        if(_): read [ mo_dev_read(r): kind a ]
+        return(r): r
+    ]
+    btget(text): f "text"
+    btget(pos): f "pos"
+    len(n): text
+    mo_arg(k): a 1 {n - pos}
+    if(_): {k > n - pos} [ set(k): {n - pos} ]
+    if(_): {k < 0} [ set(k): 0 ]
+    slice(r): text pos k
+    btput(_): f "pos" {pos + k}
+]
+
+# write_file(n): h data -> the bytes written, -1 for no such handle
+sys_write_file(r): a [
+    set(r): -1
+    mo_arg(h): a 0 -1
+    mo_file(f): h
+    typeof(tf): f
+    if(_): {tf != "btree"} [ return(r): r ]
+    btget(wr): f "write"
+    if(_): {wr = false} [ return(r): r ]
+    mo_arg(data): a 1 ""
+    btget(kind): f "device" 0
+    if(_): {kind > 0} [ mo_dev_discard(r): data return(r): r ]
+    typeof(td): data
+    btget(exclusive): f "exclusive"
+    if(_): exclusive [
+        mo_fs(fs):
+        if(_): {fs = null} [ return(r): r ]
+        if(_): {td != "string" && td != "vector"} [ encode(data): data ]
+        if(_): {td != "vector"} [ text_bytes(data): data ]
+        btget(path): f "path"
+        account_mutate(ok): fs path false
+        if(_): {ok = false} [ return(r): -1 ]
+        btget(pos): f "pos"
+        bl_pwrite(r): fs path pos data
+        mo_sync(saved): fs
+        if(_): {saved != 0} [ return(r): -1 ]
+        if(_): {r >= 0} [ btput(_): f "pos" {pos + r} ]
+        return(r): r
+    ]
+    if(_): {td != "string"} [ encode(data): data ]
+    btget(text): f "text"
+    concat(text): text data
+    btput(_): f "text" text
+    btput(_): f "changed" true
+    len(r): data
+]
+
+# close_file(ok): h -> 0, or -1 for no such handle or a failed write
+sys_close_file(r): a [
+    set(r): -1
+    mo_arg(h): a 0 -1
+    mo_file(f): h
+    typeof(tf): f
+    if(_): {tf != "btree"} [ return(r): r ]
+    btdel(_): mo_files h
+    btget(kind): f "device" 0
+    if(_): {kind > 0} [ return(r): 0 ]
+    btget(exclusive): f "exclusive"
+    if(_): exclusive [ return(r): 0 ]
+    set(r): 0
+    btget(changed): f "changed"
+    if(_): changed [
+        mo_fs(fs):
+        typeof(t): fs
+        if(_): {t != "btree"} [
+            set(r): -1
+            return(r): r
+        ]
+        btget(path): f "path"
+        account_mutate(ok): fs path false
+        if(_): {ok = false} [ return(r): -1 ]
+        btget(text): f "text"
+        bl_clean(p): path
+        bl_parent(up): p
+        bl_mkdirs(_): fs up
+        bl_write_text(r): fs p text
+        mo_sync(_): fs
+    ]
+]
+
+# --- bread, bwrite and bsize: the runtime's on a disk (/dev/hda ...),
+# and on any other path inside a file of the root file system, so a
+# program keeps a store of pages (Dubna KV) in a file as on the hosted
+# ussr
+
+mo_is_dev(r): path [
+    set(r): false
+    typeof(t): path
+    if(_): {t != "string"} [ return(r): r ]
+    len(n): path
+    if(_): {n > 5} [
+        slice(p5): path 0 5
+        set(r): {p5 = "/dev/"}
+    ]
+]
+
+# bread(v): path lba [count [sector]]
+sys_bread(r): a [
+    set(r): null
+    mo_arg(path): a 0 ""
+    mo_arg(lba): a 1 0
+    mo_arg(count): a 2 1
+    mo_arg(sector): a 3 512
+    mo_is_dev(d): path
+    if(_): d [
+        bread(r): path lba count sector
+        return(r): r
+    ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    bl_pread(r): fs path {lba * sector} {count * sector}
+]
+
+# bwrite(n): path lba bytes [sector]
+sys_bwrite(r): a [
+    set(r): -1
+    mo_arg(path): a 0 ""
+    mo_arg(lba): a 1 0
+    mo_arg(bytes): a 2 null
+    mo_arg(sector): a 3 512
+    mo_is_dev(d): path
+    if(_): d [
+        bwrite(r): path lba bytes sector
+        return(r): r
+    ]
+    typeof(tb): bytes
+    if(_): {tb != "vector"} [ return(r): r ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    bl_pwrite(r): fs path {lba * sector} bytes
+    mo_sync(_): fs
+]
+
+# bsize(n): path -> a disk's or a file's size in bytes, -1
+sys_bsize(r): a [
+    set(r): -1
+    mo_arg(path): a 0 ""
+    mo_is_dev(d): path
+    if(_): d [
+        bsize(r): path
+        return(r): r
+    ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    bl_get(rec): fs path
+    typeof(tr): rec
+    if(_): {tr = "vector"} [
+        at(ty): rec 0
+        if(_): {ty = "f"} [ at(r): rec 1 ]
+    ]
+]
+
+# --- Murmansk, the firewall (src/murmansk)
+
+# the rules in /etc/murmansk.rules; a line saying what came of it
+mo_fw_load(r): fs [
+    murmansk_reset(_):
+    bl_read_text(text): fs "/etc/murmansk.rules"
+    typeof(t): text
+    set(from): "no /etc/murmansk.rules"
+    set(bad): 0
+    if(_): {t = "string"} [
+        murmansk_load_text(bad): text
+        set(from): "/etc/murmansk.rules"
+    ]
+    btlen(n): mu_rules
+    str_from_int(ns): n
+    concat(r): "fw:      Murmansk, " ns " rules from " from "; in " mu_in ", out " mu_out
+    if(_): {bad > 0} [
+        str_from_int(bs): bad
+        murmansk_error(why):
+        concat(r): r " (" bs " wrong lines left out: " why ")"
+    ]
+]
+
+# the rules back from text kept before a program ran: what it changed
+# lived in its memory, given back now
+mo_fw_restore(r): text [
+    mu_reload(r): text
+]
+
+# fw(s): [command] -> the firewall's report, which it prints. A command
+# is a rule to add at the end ("allow in tcp 8080"), "delete N|NAME",
+# "insert N rule", "move A B", "test in tcp a.b.c.d PORT", "conns", "zero",
+# "top", "lint", "confirm", "profile NAME", "group G on|off", "block IP
+# SECONDS", "unblock IP", "iptables", "policy in|out allow|deny", "save"
+# (into /etc/murmansk.rules) or "load".
+sys_fw(r): a [
+    mo_arg(cmd): a 0 ""
+    mu_words(w): cmd
+    len(n): w
+    set(st): 0
+    set(first): ""
+    if(_): {n > 0} [ at(first): w 0 ]
+    murmansk_command(mc): cmd
+    if(_): {mc != null} [
+        at(st): mc 0
+        at(said): mc 1
+        if(_): {said != ""} [ print(_): said ]
+        if(_): {st != 0} [
+            murmansk_error(why):
+            concat(m): "fw: " why "\n"
+            write_stderr(_): m
+        ]
+        if(_): {first = "test" || first = "conns" || first = "top" || first = "lint" || first = "iptables"} [ return(r): said ]
+        murmansk_report(r):
+        print(_): r
+        return(r): r
+    ]
+    if(_): {first = "delete" && n = 2} [
+        at(x): w 1
+        mu_number(k): x
+        murmansk_delete(st): k
+    ]
+    elif(_): {first = "save"} [
+        murmansk_text(text):
+        mo_fs(fs):
+        typeof(t): fs
+        set(st): -1
+        if(_): {t = "btree"} [
+            bl_write_text(st): fs "/etc/murmansk.rules" text
+            mo_sync(_): fs
+        ]
+        if(_): {st = 0} [ print(_): "saved in /etc/murmansk.rules" ]
+        else(_): [ mu_fail(_): "/etc/murmansk.rules could not be written" ]
+    ]
+    elif(_): {first = "load"} [
+        mo_fs(fs):
+        typeof(t): fs
+        if(_): {t = "btree"} [
+            mo_fw_load(line): fs
+            print(_): line
+        ]
+    ]
+    elif(_): {n > 0} [ murmansk_add(st): cmd ]
+    if(_): {st != 0} [
+        murmansk_error(why):
+        concat(m): "fw: " why "\n"
+        write_stderr(_): m
+    ]
+    murmansk_report(r):
+    print(_): r
+]
+
+# c_load(lib): path -> a C library of the root file system (an ELF shared
+# object built freestanding, see arch/amd64/cffi.inc), its number, or
+# null; a bare name is looked for in /lib. c_sym, c_call and the others
+# are the runtime's.
+sys_c_load(r): a [
+    set(r): null
+    mo_arg(path): a 0 ""
+    str_find(slash): path "/" 0
+    if(_): {slash < 0} [ concat(path): "/lib/" path ]
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    bl_is_dir(d): fs path
+    bl_exists(e): fs path
+    if(_): {e = false || d} [ return(r): r ]
+    bl_read_bytes(bytes): fs path
+    typeof(tb): bytes
+    if(_): {tb = "vector"} [ k_elf_load(r): bytes ]
+]
+
+# rename_path(r): from to -> 0, 1 when it failed (there is something at
+# to already, among other things)
+sys_rename_path(r): a [
+    set(r): 1
+    mo_fs(fs):
+    typeof(t): fs
+    if(_): {t != "btree"} [ return(r): r ]
+    mo_arg(from): a 0 ""
+    mo_arg(to): a 1 ""
+    account_mutate(from_ok): fs from true
+    if(_): {from_ok = false} [ return(r): r ]
+    account_mutate(to_ok): fs to true
+    if(_): {to_ok = false} [ return(r): r ]
+    bl_rename(st): fs from to
+    if(_): {st = 0} [
+        mo_sync(_): fs
+        set(r): 0
+    ]
+]
+
+# localtime(v): [seconds] -> [year month day hour minute second weekday
+# yearday] (weekday 0 Sunday, yearday 0 for 1 January); the clock is UTC
+sys_localtime(r): a [
+    time(now):
+    mo_arg(t): a 0 now
+    typeof(tt): t
+    if(_): {tt != "integer"} [ str_trunc(t): t ]
+    str_trunc(days): {t / 86400}
+    set(secs): {t - days * 86400}
+    if(_): {secs < 0} [
+        set(secs): {secs + 86400}
+        set(days): {days - 1}
+    ]
+    # Howard Hinnant's civil_from_days
+    set(z): {days + 719468}
+    set(era): 0
+    if(_): {z >= 0} [ str_trunc(era): {z / 146097} ]
+    else(_): [ str_trunc(era): {(z - 146096) / 146097} ]
+    set(doe): {z - era * 146097}
+    str_trunc(a1): {doe / 1460}
+    str_trunc(a2): {doe / 36524}
+    str_trunc(a3): {doe / 146096}
+    str_trunc(yoe): {(doe - a1 + a2 - a3) / 365}
+    str_trunc(b1): {yoe / 4}
+    str_trunc(b2): {yoe / 100}
+    set(doy): {doe - (365 * yoe + b1 - b2)}
+    str_trunc(mp): {(5 * doy + 2) / 153}
+    str_trunc(c1): {(153 * mp + 2) / 5}
+    set(d): {doy - c1 + 1}
+    set(m): {mp + 3}
+    if(_): {mp >= 10} [ set(m): {mp - 9} ]
+    set(y): {yoe + era * 400}
+    if(_): {m <= 2} [ set(y): {y + 1} ]
+    # the day of the year
+    set(leap): {(y % 4 = 0 && y % 100 != 0) || y % 400 = 0}
+    vec(before): ""
+    push(_): before 0
+    push(_): before 31
+    push(_): before 59
+    push(_): before 90
+    push(_): before 120
+    push(_): before 151
+    push(_): before 181
+    push(_): before 212
+    push(_): before 243
+    push(_): before 273
+    push(_): before 304
+    push(_): before 334
+    at(yd): before {m - 1}
+    set(yd): {yd + d - 1}
+    if(_): {leap && m > 2} [ set(yd): {yd + 1} ]
+    set(wd): {(days + 4) % 7}
+    if(_): {wd < 0} [ set(wd): {wd + 7} ]
+    str_trunc(hh): {secs / 3600}
+    str_trunc(mi): {(secs - hh * 3600) / 60}
+    vec(r): ""
+    push(_): r y
+    push(_): r m
+    push(_): r d
+    push(_): r hh
+    push(_): r mi
+    push(_): r {secs - hh * 3600 - mi * 60}
+    push(_): r wd
+    push(_): r yd
+]
+
+# run(status): name [args ...]: /bin/name.ru (or the path given) from
+# the root file system, else a program of the boot image
+sys_run(r): a [
+    if(_): {a = null} [ return(r): 127 ]
+    len(n): a
+    if(_): {n = 0} [
+        bl_err(_): "run(status): program [args ...]"
+        return(r): 127
+    ]
+    mo_run_args(r): a false
+]
+
+# Lenin needs the hosted runtime for its model requests and child tests.
+sys_lenin(r): a [
+    mo_fs(fs):
+    if(_): {fs = null} [ return(r): 127 ]
+    bl_exists(runtime): fs "/bin/ussr"
+    bl_exists(program): fs "/bin/lenin.ru"
+    if(_): {runtime = false || program = false} [
+        print(_): "lenin requires /bin/ussr and /bin/lenin.ru on the boot disk"
+        return(r): 127
+    ]
+    vec(args): ""
+    push(_): args "/bin/lenin.ru"
+    len(n): a
+    set(i): 0
+    while(_): {i < n} [
+        at(arg): a i
+        push(_): args arg
+        set(i): {i + 1}
+    ]
+    mo_run_mode(r): "/bin/ussr" args false
+]
+
+# Rush probes for a program before it tries compiling a command.
+# Null means lookup missed. An executable may itself return 127.
+sys_shell_run(r): a [
+    mo_run_args(r): a true
+]
+
+mo_run_args(r): a probe [
+    len(n): a
+    if(_): {n = 0} [ return(r): null ]
+    at(name): a 0
+    vec(args): ""
+    set(i): 1
+    while(_): {i < n} [
+        at(x): a i
+        push(_): args x
+        set(i): {i + 1}
+    ]
+    if(_): probe [
+        str_find(slash): name "/" 0
+        if(_): {slash > 0} [ concat(name): mo_cwd "/" name ]
+    ]
+    mo_run_mode(r): name args probe
+]
+
+# the last three bytes of s, "" when it is shorter
+mo_ext(r): s [
+    set(r): ""
+    len(n): s
+    if(_): {n > 3} [ slice(r): s {n - 3} 3 ]
+]
+
+# Moscow has three runtimes for USSR:
+#   1. the native ussr, /bin/ussr, a Linux program (arch/amd64/native.inc)
+#   2. the NASM USSR runtime, which runs .ru bytecode (ussr_rt.nasm)
+#   3. russia.ru, the USSR interpreter written in USSR, itself on 2
+# Rush and native .ru files run on 2. A .su is compiled by 1 and runs
+# on 2 when its commands are supported. Russia .ru files and compatibility
+# source programs run on 3. run(_): "ussr" "a.su" runs the whole program on 1.
+
+# the .su at path compiled for runtime 2 by runtime 1: [status, bytes,
+# missing]: status -1 and bytes null when there is no /bin/ussr to compile
+# with, or when the .ru calls a command runtime 2 does not have, missing
+# (else ""); otherwise ussr -c's exit status, with the .ru's bytes when it
+# is 0
+mo_compile(r): fs path [
+    vec(r): ""
+    set(miss): ""
+    set(st): -1
+    set(bytes): null
+    set(ussr): "/bin/ussr"
+    bl_exists(e): fs ussr
+    if(_): e [
+        bl_read_bytes(ub): fs ussr
+        typeof(tu): ub
+        set(elf): false
+        if(_): {tu = "vector"} [
+            len(nb): ub
+            if(_): {nb > 3} [
+                at(b0): ub 0
+                at(b1): ub 1
+                set(elf): {b0 = 127 && b1 = 69}
+            ]
+        ]
+        if(_): elf [
+            # one task compiles one program at a time: the .ru is read
+            # and removed before it runs
+            k_task(id):
+            str_from_int(ids): id
+            concat(out): "/tmp/moscow-" ids ".ru"
+            bl_is_dir(td): fs "/tmp"
+            if(_): {td = false} [
+                bl_mkdirs(_): fs "/tmp"
+                mo_sync(_): fs
+            ]
+            vec(cargs): ""
+            push(_): cargs ussr
+            push(_): cargs "-c"
+            push(_): cargs path
+            push(_): cargs out
+            k_exec_bytes(st): ub cargs
+            k_owner(own):
+            set(depth): {own % 64 + 1}
+            net_drop(_): id depth
+            tls_drop(_): id depth
+            gui_drop(_): id depth
+            lx_drop(_): id depth
+            # ussr wrote the .ru: the root as it is now
+            mo_fs(fs2):
+            typeof(tf): fs2
+            if(_): {tf = "btree"} [
+                bl_exists(made): fs2 out
+                if(_): made [
+                    if(_): {st = 0} [ bl_read_bytes(bytes): fs2 out ]
+                    bl_remove(_): fs2 out
+                    mo_sync(_): fs2
+                ]
+            ]
+            typeof(tb): bytes
+            if(_): {st = 0 && tb != "vector"} [
+                bl_err(_): "ussr -c wrote no .ru"
+                set(st): 1
+                set(bytes): null
+            ]
+            # a command the NASM runtime does not have (async, say) is for
+            # russia.ru, which has more of the language: the load is only
+            # checked here, nothing runs
+            if(_): {st = 0} [
+                k_ru_check(_):
+                k_exec_bytes(_): bytes
+                k_ru_missing(miss):
+                if(_): {miss != ""} [
+                    set(st): -1
+                    set(bytes): null
+                ]
+            ]
+        ]
+    ]
+    push(_): r st
+    push(_): r bytes
+    push(_): r miss
+]
+
+# Compile a Rush entry with the native compiler. The source and generated
+# bytecode are temporary and removed before the shell executes the entry.
+sys_shell_compile(r): a [
+    set(r): null
+    mo_arg(source): a 0 ""
+    if(_): {mo_base < 0} [ return(r): null ]
+    mo_fs(fs):
+    bl_exists(compiler): fs "/bin/ussr"
+    if(_): {compiler = false} [ return(r): null ]
+    k_task(id):
+    str_from_int(ids): id
+    k_ticks(tick):
+    set(taken): true
+    while(_): taken [
+        str_from_int(suffix): tick
+        concat(path): "/tmp/rush-" ids "-" suffix ".su"
+        bl_exists(taken): fs path
+        set(tick): {tick + 1}
+    ]
+    bl_mkdirs(_): fs "/tmp"
+    bl_write_text(st): fs path source
+    if(_): {st != 0} [ return(r): null ]
+    mo_sync(_): fs
+    mo_compile(compiled): fs path
+    mo_fs(fs2):
+    bl_remove(_): fs2 path
+    mo_sync(_): fs2
+    return(r): compiled
+]
+
+# Resolve a program as [path, args, bytes, runtime]. Native .ru files
+# run on NASM. Russia .ru files and .su files that require Russia pass
+# the program's path as its first argument. A bare name first looks
+# for a precompiled /bin/name.ru. Return null when there is no file.
+# A failed compilation returns null bytes and the compiler's status
+# as a fifth item.
+mo_find(r): name args [
+    set(r): null
+    set(fs): null
+    if(_): {mo_base >= 0} [ mo_fs(fs): ]
+    mo_locate(path): fs name
+    if(_): {path != ""} [
+        if(_): {mo_role != "ted"} [
+            bl_clean(path): path
+            str_find(bin): path "/bin/" 0
+            str_find(boot): path "/boot/" 0
+            if(_): {bin != 0 && boot != 0} [ return(r): null ]
+            if(_): {path = "/boot/moscow.ru"} [ return(r): null ]
+        ]
+        account_access(searchable): fs path 0
+        if(_): {searchable = false} [ return(r): null ]
+        bl_permissions(meta): fs path
+        if(_): {meta != null} [
+            at(explicit): meta 2
+            if(_): explicit [
+                account_access(executable): fs path 1
+                if(_): {executable = false} [ return(r): null ]
+            ]
+        ]
+        mo_ext(ext): path
+        set(runtime): 2
+        if(_): {ext = ".su"} [
+            if(_): {mo_role != "ted"} [ return(r): null ]
+            mo_compile(made): fs path
+            at(cst): made 0
+            at(cbytes): made 1
+            if(_): {cst > 0} [
+                # it does not compile: ussr said why, and russia would too
+                vec(r): ""
+                push(_): r path
+                push(_): r args
+                push(_): r null
+                push(_): r 2
+                push(_): r cst
+                return(r): r
+            ]
+            if(_): {cst = 0} [
+                vec(r): ""
+                push(_): r path
+                push(_): r args
+                push(_): r cbytes
+                push(_): r 2
+                return(r): r
+            ]
+        ]
+        bl_read_bytes(bytes): fs path
+        typeof(tb): bytes
+        if(_): {tb = "vector"} [
+            mo_is_elf(elf): bytes
+            if(_): {elf && mo_role != "ted"} [ return(r): null ]
+            mo_is_russia(compat): bytes
+            if(_): {ext = ".su" || compat} [
+                set(runtime): 3
+                mo_prepend(args): path args
+                set(path): "/bin/russia.ru"
+                bl_exists(e): fs path
+                if(_): {e = false} [ set(path): "/boot/russia.ru" ]
+                bl_read_bytes(bytes): fs path
+            ]
+            elif(_): elf [
+                set(runtime): 1
+                mo_prepend(args): path args
+            ]
+            vec(r): ""
+            push(_): r path
+            push(_): r args
+            push(_): r bytes
+            push(_): r runtime
+        ]
+    ]
+]
+
+mo_prepend(r): path args [
+    vec(r): ""
+    push(_): r path
+    len(n): args
+    set(i): 0
+    while(_): {i < n} [
+        at(x): args i
+        push(_): r x
+        set(i): {i + 1}
+    ]
+]
+
+# Match the .ru signature and Russia's source-container ABI. Russia
+# verifies the remaining header and checksum before running the payload.
+mo_is_russia(r): bytes [
+    set(r): false
+    len(n): bytes
+    if(_): {n < 28} [ return(r): r ]
+    vec(want): ""
+    push(_): want 137
+    push(_): want 85
+    push(_): want 83
+    push(_): want 83
+    push(_): want 82
+    push(_): want 13
+    push(_): want 10
+    push(_): want 26
+    set(i): 0
+    while(_): {i < 8} [
+        at(a): bytes i
+        at(b): want i
+        if(_): {a != b} [ return(r): r ]
+        set(i): {i + 1}
+    ]
+    at(a): bytes 12
+    at(b): bytes 13
+    at(c): bytes 14
+    at(d): bytes 15
+    set(r): {(a | (b << 8) | (c << 16) | (d << 24)) = 1381302275}
+]
+
+mo_is_elf(r): bytes [
+    set(r): false
+    len(nb): bytes
+    if(_): {nb > 3} [
+        at(b0): bytes 0
+        at(b1): bytes 1
+        set(r): {b0 = 127 && b1 = 69}
+    ]
+]
+
+# runtime(r): name -> which runtime run(_) gives the program: 1 the native
+# ussr (a Linux program), 2 the NASM runtime (a .ru, or a .su that
+# /bin/ussr compiles), 3 russia.ru (a .su with no /bin/ussr, or one
+# calling a command 2 does not have), 0 none. A .su is compiled to know.
+sys_runtime(r): a [
+    set(r): 0
+    mo_arg(name): a 0 ""
+    if(_): {mo_base < 0 || name = ""} [ return(r): r ]
+    mo_fs(fs):
+    mo_locate(path): fs name
+    if(_): {path = ""} [ return(r): r ]
+    mo_ext(ext): path
+    set(r): 2
+    if(_): {ext = ".su"} [
+        if(_): {mo_role != "ted"} [ return(r): 0 ]
+        # as run(_) does it: compiled and checked, so this is what it gets
+        mo_compile(made): fs path
+        at(cst): made 0
+        set(r): 2
+        if(_): {cst < 0} [ set(r): 3 ]
+        return(r): r
+    ]
+    bl_read_bytes(bytes): fs path
+    typeof(tb): bytes
+    if(_): {tb = "vector"} [
+        mo_is_elf(elf): bytes
+        if(_): elf [ set(r): 1 ]
+        else(_): [
+            mo_is_russia(compat): bytes
+            if(_): compat [ set(r): 3 ]
+        ]
+    ]
+]
+
+# the path of a program on the root, "" when it is not there
+mo_locate(r): fs name [
+    set(r): ""
+    vec(tries): ""
+    str_find(slash): name "/" 0
+    mo_ext(ext): name
+    if(_): {slash >= 0} [ push(_): tries name ]
+    elif(_): {ext = ".ru" || ext = ".su"} [
+        concat(p): "/bin/" name
+        push(_): tries p
+    ]
+    else(_): [
+        concat(p): "/bin/" name ".ru"
+        push(_): tries p
+        concat(p): "/bin/" name ".su"
+        push(_): tries p
+        # a Linux program
+        concat(p): "/bin/" name
+        push(_): tries p
+        # Programs also available directly from the boot image.
+        concat(p): "/boot/" name ".ru"
+        push(_): tries p
+        concat(p): "/src/ussr/src/" name "/" name ".su"
+        push(_): tries p
+    ]
+    if(_): {fs = null} [ return(r): r ]
+    len(nt): tries
+    set(i): 0
+    while(_): {i < nt && r = ""} [
+        at(p): tries i
+        set(d): true
+        bl_exists(e): fs p
+        if(_): e [ bl_is_dir(d): fs p ]
+        if(_): {e && d = false} [ set(r): p ]
+        set(i): {i + 1}
+    ]
+]
+
+# what a found program that did not compile gives: ussr -c's status, else 0
+mo_unbuilt(r): found [
+    set(r): 0
+    at(bytes): found 2
+    typeof(tb): bytes
+    if(_): {tb != "vector"} [
+        set(r): 1
+        len(n): found
+        if(_): {n > 4} [ at(r): found 4 ]
+    ]
+]
+
+mo_run(r): name args [
+    mo_run_mode(r): name args false
+]
+
+mo_exec_program(r): bytes args [
+    k_exec_bytes(r): bytes args
+    # Clean up the nested program's resources after it finishes.
+    k_owner(own):
+    k_task(id):
+    set(depth): {own % 64 + 1}
+    net_drop(_): id depth
+    tls_drop(_): id depth
+    gui_drop(_): id depth
+    lx_drop(_): id depth
+]
+
+mo_run_mode(r): name args probe [
+    set(r): 127
+    mo_find(found): name args
+    typeof(tf): found
+    if(_): {tf = "vector"} [
+        mo_unbuilt(bad): found
+        if(_): {bad != 0} [
+            set(r): bad
+            return(r): r
+        ]
+        at(args): found 1
+        at(bytes): found 2
+        mo_exec_program(r): bytes args
+        return(r): r
+    ]
+    if(_): {mo_role != "ted"} [
+        if(_): probe [ return(r): null ]
+        print(_): "run: executable unavailable to this session"
+        return(r): 127
+    ]
+    # Try the boot image when the root has no matching program.
+    len(na): args
+    if(_): {na = 0} [
+        if(_): {name = "rush" || name = "russia"} [ concat(name): name ".ru" ]
+        if(_): probe [
+            k_modules(modules):
+            len(n): modules
+            set(i): 0
+            while(_): {i < n} [
+                at(module): modules i
+                if(_): {name = module && module != "ussr_rt.bin"} [
+                    k_exec(r): name
+                    return(r): r
+                ]
+                set(i): {i + 1}
+            ]
+            return(r): null
+        ]
+        k_exec(r): name
+    ]
+    elif(_): probe [ set(r): null ]
+    else(_): [
+        concat(m): name ": no such program in /bin"
+        bl_err(r): m
+        set(r): 127
+    ]
+]
+
+# --- tasks: programs side by side (arch/amd64/task.inc)
+
+# __task_ended: id -> the runtime's call when a task ends or is killed:
+# what it had in the kernel goes
+mo_task_ended(r): a [
+    set(r): 0
+    mo_arg(id): a 0 -1
+    if(_): {id <= 0} [ return(r): r ]
+    if(_): {id = mo_round_task} [ set(mo_round_task): null ]
+    btdel(_): mo_task_recipes id
+    kh_task_end(_): id
+    net_drop(_): id 0
+    tls_drop(_): id 0
+    gui_drop(_): id 0
+    lx_drop(_): id 0
+]
+
+# spawn(id): name [args ...] -> a task running the program next to the
+# shell, in an address space of its own; its id, or -1
+sys_spawn(r): a [
+    set(r): -1
+    len(n): a
+    if(_): {n = 0} [
+        bl_err(_): "spawn(id): program [args ...]"
+        return(r): r
+    ]
+    at(name): a 0
+    vec(args): ""
+    set(i): 1
+    while(_): {i < n} [
+        at(x): a i
+        typeof(tx): x
+        if(_): {tx != "string"} [ str_from_number(x): x 6 ]
+        push(_): args x
+        set(i): {i + 1}
+    ]
+    mo_task_spawn(r): name args name
+    if(_): {r < 0} [
+        concat(m): "spawn: could not start " name
+        bl_err(_): m
+    ]
+    else(_): [
+        str_from_int(ids): r
+        concat(m): "[" ids "] " name
+        print(_): m
+    ]
+]
+
+# tasks(v): -> [[id, name, state, cpu ms, KiB], ...], and prints them
+sys_tasks(r): a [
+    k_tasks(r):
+    print(_): "   ID  STATE       CPU ms     KiB  NAME"
+    len(n): r
+    set(i): 0
+    while(_): {i < n} [
+        at(t): r i
+        at(id): t 0
+        at(nm): t 1
+        at(st): t 2
+        at(ms): t 3
+        at(kb): t 4
+        str_from_int(ids): id
+        str_from_int(mss): ms
+        str_from_int(kbs): kb
+        mo_pad(ids): ids 5
+        mo_pad_right(st): st 10
+        mo_pad(mss): mss 8
+        mo_pad(kbs): kbs 8
+        concat(line): ids "  " st mss kbs "  " nm
+        print(_): line
+        set(i): {i + 1}
+    ]
+]
+
+# s padded on the left to width
+mo_pad(r): s width [
+    set(r): s
+    len(n): r
+    while(_): {n < width} [
+        concat(r): " " r
+        set(n): {n + 1}
+    ]
+]
+
+# s padded on the right to width
+mo_pad_right(r): s width [
+    set(r): s
+    len(n): r
+    while(_): {n < width} [
+        concat(r): r " "
+        set(n): {n + 1}
+    ]
+]
+
+# kill(r): id -> 0 when the task is ended, -1 when there is none
+sys_kill(r): a [
+    mo_arg(id): a 0 -1
+    k_kill(r): id
+    if(_): {r < 0} [
+        str_from_int(ids): id
+        concat(m): "kill: no task " ids " to end (task 0 is the kernel's)"
+        bl_err(_): m
+    ]
+]
+
+# wait(status): id -> waits for the task to end: its status, or -1
+sys_wait(r): a [
+    mo_arg(id): a 0 -1
+    k_wait(r): id
+]
+
+# fg(status): id -> the task gets the console until it ends: its status;
+# Ctrl-C ends it (130), Ctrl-Z gives the console back with the task
+# still running (-2); -1 when there is none
+sys_fg(r): a [
+    mo_arg(id): a 0 -1
+    k_fg(r): id
+    if(_): {r = -2} [
+        str_from_int(ids): id
+        concat(m): "[" ids "] goes on in the background"
+        print(_): m
+    ]
+    if(_): {r = -1} [
+        str_from_int(ids): id
+        concat(m): "fg: no task " ids " to give the console to"
+        bl_err(_): m
+    ]
+]
+
+# prio(old): id n -> the task's slice is n ticks (1 .. 20): next to tasks
+# that never wait it gets n times the CPU of one at 1; the old slice
+sys_prio(r): a [
+    mo_arg(id): a 0 -1
+    mo_arg(n): a 1 1
+    k_prio(r): id n
+    if(_): {r < 0} [
+        str_from_int(ids): id
+        concat(m): "prio: no task " ids
+        bl_err(_): m
+    ]
+]
+
+# limit(old): id kib -> the task may have this much memory of its own (0:
+# no limit); over it, it ends; the old limit
+sys_limit(r): a [
+    mo_arg(id): a 0 -1
+    mo_arg(kib): a 1 0
+    k_limit(r): id kib
+    if(_): {r < 0} [
+        str_from_int(ids): id
+        concat(m): "limit: no task " ids " (task 0 has none)"
+        bl_err(_): m
+    ]
+]
+
+# install(status): [args ...] runs the installer, /bin/install.ru
+sys_install(r): a [
+    mo_run(r): "/bin/install.ru" a
+]
+
+sys_help(r): a [
+    set(r): 0
+    print(_): "Moscow kernel commands (USSR commands; each prints and returns):"
+    print(_): "  help(_):                this list"
+    print(_): "  ls(_): [path]           a directory of the root file system"
+    print(_): "  tree(_): [path]         everything under a path"
+    print(_): "  cat(_): path            a file's text"
+    print(_): "  readfile(s): path       a file as a string; writefile(r): path text"
+    print(_): "  make_dir(r): path       remove_file(r): path   file_exists(b): path"
+    print(_): "  run(status): name ...   /bin/name.ru (stalin, belarus, install, ...), a .su"
+    print(_): "                          compiled: run(_): \"Mbl\" \"/home/notes.txt\" edits"
+    print(_): "  lenin(status): [args]  run Lenin from the live or installed system"
+    print(_): "  runtime(r): name        what runs it: 1 /bin/ussr, 2 NASM (a .ru, or a .su"
+    print(_): "                          /bin/ussr -c compiles), 3 russia.ru (no /bin/ussr)"
+    print(_): "  open_file(h): path mode read_line(s): h write_file(n): h text close_file(r): h"
+    print(_): "  install(status):        install USSR onto another disk"
+    print(_): "  daemon(r): \"name start|stop|restart|status\""
+    print(_): "  kvh(_):                 KHV Control Room on bare-metal AMD SVM hosts"
+    print(_): "  spawn(id): name ...     the program as a task of its own, next to the shell"
+    print(_): "  tasks(_):  kill(r): id  wait(status): id   the tasks, ending one, its end"
+    print(_): "  ps(_):  pkill(status): name   list tasks, or stop by exact task name"
+    print(_): "  fg(status): id          the console to a task (Ctrl-C ends it, Ctrl-Z: back)"
+    print(_): "  prio(old): id n  limit(old): id kib   its slice (1 .. 20 ticks), its memory"
+    print(_): "  df(_):  fsck(_):        the root file system, its free space, a check"
+    print(_): "  uptime(_): mem(_): cpu(_): uname(_): pwd(_): clear(_): color(_): fg bg"
+    print(_): "  net(_): ping(n): host   the network card and address; ICMP echo"
+    print(_): "  fw(s): [rule|delete N|policy in|out allow|deny|save|load]  Murmansk, the firewall"
+    print(_): "  socket_tcp bind listen accept recv send close connect, wait_readable"
+    print(_): "  run(_): \"kremlin\"      the desktop; Petersburg windows (gui.su), gui(s): [WxH]"
+    print(_): "  launch(r): prog [params]  terminal_open(t): canvas  terminal_run(st): t [prog]"
+    print(_): "  reboot(_): halt(_):     restart or stop the machine (Ctrl-D halts too)"
+]
+
+mo_syscalls(r): [
+    kh_init(_):
+    btree(mo_task_recipes):
+    k_syscall(_): "kvh" "sys_kvh"
+    k_syscall(_): "khv" "sys_khv"
+    k_syscall(_): "khv_tick" "sys_khv_tick"
+    set(r): 0
+    k_syscall(_): "permissions" "sys_permissions"
+    k_syscall(_): "account_identity" "sys_identity"
+    k_syscall(_): "whoami" "sys_whoami"
+    k_syscall(_): "account_register" "sys_account_register"
+    k_syscall(_): "china_path" "sys_china_path"
+    k_syscall(_): "china_run" "sys_china_run"
+    k_syscall(_): "china_chdir" "sys_cd"
+    k_syscall(_): "china_stat" "sys_china_stat"
+    k_syscall(_): "china_read" "sys_china_read"
+    k_syscall(_): "china_du" "sys_china_du"
+    k_syscall(_): "china_copy" "sys_china_copy"
+    k_syscall(_): "china_mount" "sys_china_mount"
+    k_syscall(_): "china_dd_check" "sys_china_dd_check"
+    k_syscall(_): "shell_run" "sys_shell_run"
+    k_syscall(_): "shell_compile" "sys_shell_compile"
+    k_syscall(_): "help" "sys_help"
+    k_syscall(_): "ls" "sys_ls"
+    k_syscall(_): "tree" "sys_tree"
+    k_syscall(_): "cat" "sys_cat"
+    k_syscall(_): "readfile" "sys_readfile"
+    k_syscall(_): "read_bytes" "sys_read_bytes"
+    k_syscall(_): "write_bytes" "sys_write_bytes"
+    k_syscall(_): "writefile" "sys_writefile"
+    k_syscall(_): "file_exists" "sys_file_exists"
+    k_syscall(_): "is_dir" "sys_is_dir"
+    k_syscall(_): "list_dir" "sys_list_dir"
+    k_syscall(_): "make_dir" "sys_make_dir"
+    k_syscall(_): "remove_file" "sys_remove_file"
+    k_syscall(_): "run" "sys_run"
+    k_syscall(_): "lenin" "sys_lenin"
+    k_syscall(_): "runtime" "sys_runtime"
+    k_syscall(_): "install" "sys_install"
+    k_syscall(_): "spawn" "sys_spawn"
+    k_syscall(_): "daemon" "sys_daemon"
+    k_syscall(_): "cron_scan" "sys_cron_scan"
+    k_syscall(_): "ntp_sync" "sys_ntp_sync"
+    k_syscall(_): "dnsd_poll" "sys_dnsd_poll"
+    k_syscall(_): "tasks" "sys_tasks"
+    k_syscall(_): "task_list" "sys_task_list"
+    k_syscall(_): "task_control" "sys_task_control"
+    k_syscall(_): "service_list" "sys_service_list"
+    k_syscall(_): "kill" "sys_kill"
+    k_syscall(_): "wait" "sys_wait"
+    k_syscall(_): "fg" "sys_fg"
+    k_syscall(_): "prio" "sys_prio"
+    k_syscall(_): "limit" "sys_limit"
+    k_syscall(_): "__task_ended" "mo_task_ended"
+    k_syscall(_): "__linux" "sys_linux"
+    k_syscall(_): "df" "sys_df"
+    k_syscall(_): "fsck" "sys_fsck"
+    k_syscall(_): "open_file" "sys_open_file"
+    k_syscall(_): "read_line" "sys_read_line"
+    k_syscall(_): "read_file" "sys_read_file"
+    k_syscall(_): "write_file" "sys_write_file"
+    k_syscall(_): "close_file" "sys_close_file"
+    k_syscall(_): "rename_path" "sys_rename_path"
+    k_syscall(_): "copy_file" "sys_copy_file"
+    k_syscall(_): "cd" "sys_cd"
+    k_syscall(_): "getcwd" "sys_getcwd"
+    k_syscall(_): "remove_dir" "sys_remove_dir"
+    k_syscall(_): "localtime" "sys_localtime"
+    k_syscall(_): "bread" "sys_bread"
+    k_syscall(_): "bwrite" "sys_bwrite"
+    k_syscall(_): "bsize" "sys_bsize"
+    k_syscall(_): "fw" "sys_fw"
+    k_syscall(_): "c_load" "sys_c_load"
+    tls_syscalls(_):
+    net_syscalls(_):
+    gui_syscalls(_):
+]
+
+# true when a key comes within ticks (100 a second); it is taken
+mo_key_within(r): ticks [
+    set(r): false
+    k_ticks(now):
+    set(until): {now + ticks}
+    while(_): {now < until} [
+        terminal_key_ready(k):
+        if(_): k [
+            terminal_raw(_):
+            terminal_getch(_):
+            terminal_sane(_):
+            set(r): true
+            return(r): r
+        ]
+        sleep(_): 20
+        k_ticks(now):
+    ]
+]
+
+init(ret): arg_cnt arg_vec [
+    k_color(_): 14 1
+    print(_): "USSR Moscow kernel for amd64"
+    k_color(_): 7 0
+    k_cpu(cpu):
+    concat(line): "cpu:     " cpu
+    print(_): line
+    # ACPI's tables, power off, and the tick's source (acpi.inc, apic.inc)
+    k_acpi(ac):
+    at(arev): ac 0
+    at(as5): ac 1
+    at(aapic): ac 2
+    at(aio): ac 3
+    if(_): {arev < 0} [ set(line): "acpi:    no tables" ]
+    else(_): [
+        str_from_int(sr): arev
+        concat(line): "acpi:    tables (RSDP revision " sr ")"
+        if(_): {as5 = 1} [ concat(line): line ", power off by S5" ]
+    ]
+    if(_): {aapic = 1} [
+        str_from_int(sio): aio
+        concat(line): line "; the local APIC's timer, " sio " IOAPIC"
+        if(_): {aio != 1} [ concat(line): line "s" ]
+    ]
+    else(_): [ concat(line): line "; the 8259 PIC and the PIT" ]
+    print(_): line
+    k_mem(m):
+    at(total): m 0
+    at(free): m 1
+    mo_kb(ts): total
+    mo_kb(fs): free
+    concat(line): "heap:    " ts ", " fs " free"
+    print(_): line
+    k_modules(mods):
+    len(n): mods
+    set(list): ""
+    set(i): 0
+    while(_): {i < n} [
+        at(name): mods i
+        if(_): {i > 0} [ concat(list): list " " ]
+        concat(list): list name
+        set(i): {i + 1}
+    ]
+    concat(line): "image:   " list
+    print(_): line
+    bdevices(devs):
+    len(nd): devs
+    set(i): 0
+    while(_): {i < nd} [
+        at(d): devs i
+        at(dev): d 0
+        at(bytes): d 1
+        at(model): d 4
+        str_trunc(mib): {bytes / 1048576}
+        str_from_int(sm): mib
+        concat(line): "disk:    " dev ", " sm " MiB, " model
+        print(_): line
+        set(i): {i + 1}
+    ]
+    # in deny, out allow until the rules come from the disk
+    murmansk_reset(_):
+    net_start(netok):
+    net_describe(nd):
+    concat(line): "net:     " nd
+    print(_): line
+    mo_find_root(found):
+    if(_): found [
+        mo_fs(root):
+        btget(label): root "label"
+        str_from_int(sb): mo_base
+        concat(line): "root:    " mo_dev " from sector " sb ", Belarus '" label "'"
+        print(_): line
+        mo_fw_load(fwline): root
+        print(_): fwline
+        tls_start(tlsok): root
+        if(_): tlsok [ print(_): "tls:     BearSSL from /lib/tls.so" ]
+        else(_): [ print(_): "tls:     none (no /lib/tls.so)" ]
+        gui_start(guiok): root
+        if(_): guiok [
+            str_from_int(gw): gui_width
+            str_from_int(gh): gui_height
+            concat(line): "gui:     Petersburg from /lib/gui.so, " gw "x" gh
+            if(_): gui_desktop [ concat(line): line ", the desktop at boot" ]
+            print(_): line
+        ]
+        else(_): [ print(_): "gui:     none (no /lib/gui.so)" ]
+        bl_read_text(host): root "/etc/hostname"
+        typeof(th): host
+        if(_): {th = "string"} [
+            str_trim(host): host
+            if(_): {host != ""} [ setenv(_): "HOSTNAME" host ]
+        ]
+        # the installer copies from here
+        setenv(_): "USSR_ROOT" mo_dev
+        # what programs look for: the system's name (Windows says
+        # Windows_NT here), the home folder, the USSR source
+        setenv(_): "OS" "Moscow"
+        getenv(home): "HOME"
+        if(_): {home = null} [ setenv(_): "HOME" "/home" ]
+        bl_is_dir(hassrc): root "/src/ussr/src"
+        if(_): hassrc [ setenv(_): "USSR_HOME" "/src/ussr" ]
+        str_from_int(sb): mo_base
+        setenv(_): "USSR_ROOT_SECTOR" sb
+        bl_read_text(motd): root "/etc/motd"
+        typeof(tm): motd
+        if(_): {tm = "string"} [ print_raw(_): motd ]
+    ]
+    else(_): [
+        print(_): "root:    no Belarus file system on the disks; the boot image only"
+    ]
+    btree(mo_files):
+    lx_init(_):
+    btput(_): mo_files "next" 3
+    set(mo_cwd): "/"
+    mo_syscalls(_):
+    getenv(usb_input): "USSR_USB_INPUT"
+    typeof(usb_type): usb_input
+    if(_): {usb_type = "string"} [
+        concat(line): "console: " usb_input
+        print(_): line
+    ]
+    set(ret): 0
+    k_boot_log_end(_):
+    set(login_root): null
+    if(_): found [ mo_fs(login_root): ]
+    getenv(single_user): "USSR_SINGLE_USER"
+    if(_): {found && single_user != "1"} [ mo_daemon_boot(_): ]
+    mo_login(logged): login_root
+    if(_): {logged = false} [
+        print(_): "Moscow: login ended."
+        k_halt(_):
+    ]
+    if(_): {kh_host = 1 && mo_role = "ted"} [ setenv(_): "USSR_KHV_HOST" "1" ]
+    if(_): {single_user = "1"} [ print(_): "moscow: single-user mode, starting the console" ]
+    # an installed system starts with the desktop, the shell after it;
+    # a key within 3 seconds (the keyboard or the serial line) skips it
+    if(_): {single_user != "1" && mo_role = "ted" && gui_desktop && gui_lib != null} [
+        print(_): "moscow: the desktop, Kremlin, in 3 seconds (a key: the shell)"
+        mo_key_within(skip): 300
+        if(_): skip [ print(_): "moscow: no desktop" ]
+        else(_): [
+            # Launch from the interactive shell, using the same path as
+            # a user typing run(_): "kremlin".
+            setenv(_): "USSR_MOSCOW_DESKTOP" "1"
+            if(_): {kh_host = 1} [
+                vec(room): ""
+                push(_): room "/bin/khv.ru"
+                push(_): room "boot"
+                sys_spawn(_): room
+            ]
+        ]
+    ]
+    k_vt_enable(_):
+    set(go): true
+    while(_): go [
+        print(_): "moscow: starting rush.ru"
+        k_exec(status): "rush.ru"
+        # what the shell's run made goes with it
+        net_drop(_): 0 1
+        tls_drop(_): 0 1
+        gui_drop(_): 0 1
+        lx_drop(_): 0 1
+        if(_): {status = 0} [ set(go): false ]
+        else(_): [
+            str_from_int(ss): status
+            concat(line): "moscow: rush.ru failed with status " ss "; restarting"
+            print(_): line
+        ]
+    ]
+    print(_): "moscow: the shell has exited; system halted"
+    k_halt(_):
+]

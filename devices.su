@@ -1,0 +1,87 @@
+# The virtual /dev directory. Block devices still have the bread/bwrite API;
+# these four character devices use ordinary file handles.
+$once
+
+# IDs are shared with arch/amd64/devices.inc.
+$define MO_DEV_NULL 1
+$define MO_DEV_ZERO 2
+$define MO_DEV_ENTROPY 3
+$define MO_DEV_PRNG 4
+
+# path has already been normalized.
+mo_dev_namespace(r): path [
+    if(_): {path = "/dev"} [ return(r): true ]
+    mo_is_dev(r): path
+]
+
+mo_dev_kind(r): path [
+    set(r): 0
+    if(_): {path = "/dev/null"} [ set(r): MO_DEV_NULL ]
+    elif(_): {path = "/dev/zero"} [ set(r): MO_DEV_ZERO ]
+    elif(_): {path = "/dev/entropy"} [ set(r): MO_DEV_ENTROPY ]
+    elif(_): {path = "/dev/prng"} [ set(r): MO_DEV_PRNG ]
+]
+
+mo_dev_list(r): [
+    vec(r): ""
+    push(_): r "null"
+    push(_): r "zero"
+    push(_): r "entropy"
+    push(_): r "prng"
+    bdevices(disks):
+    len(n): disks
+    set(i): 0
+    while(_): {i < n} [
+        at(disk): disks i
+        at(path): disk 0
+        len(bytes): path
+        slice(name): path 5 {bytes - 5}
+        push(_): r name
+        set(i): {i + 1}
+    ]
+]
+
+mo_dev_open(r): kind mode [
+    set(r): -1
+    set(read): {mode = "r" || mode = "rb"}
+    set(write): {mode = "w" || mode = "wb" || mode = "a" || mode = "ab"}
+    set(update): {mode = "r+" || mode = "rb+" || mode = "r+b" || mode = "w+" || mode = "wb+" || mode = "w+b" || mode = "a+" || mode = "ab+" || mode = "a+b"}
+    if(_): {read = false && write = false && update = false} [ return(r): r ]
+    if(_): {kind >= MO_DEV_ENTROPY && (write || update)} [ return(r): r ]
+    btree(f):
+    btput(_): f "device" kind
+    btput(_): f "read" {read || update}
+    btput(_): f "write" {write || update}
+    btget(r): mo_files "next"
+    btput(_): mo_files "next" {r + 1}
+    btput(_): mo_files r f
+]
+
+# Null and the finite entropy pool may be read to EOF. Require a count
+# for the two streams that have no EOF.
+mo_dev_read(r): kind args [
+    set(default_count): -1
+    if(_): {kind = MO_DEV_NULL} [ set(default_count): 0 ]
+    elif(_): {kind = MO_DEV_ENTROPY} [ set(default_count): 256 ]
+    mo_arg(count): args 1 default_count
+    k_dev_read(r): kind count
+]
+
+mo_dev_discard(r): data [
+    set(r): -1
+    typeof(type): data
+    if(_): {type = "string"} [
+        len(r): data
+        return(r): r
+    ]
+    if(_): {type != "vector"} [ return(r): r ]
+    len(n): data
+    set(i): 0
+    while(_): {i < n} [
+        at(b): data i
+        typeof(type): b
+        if(_): {type != "integer" || b < 0 || b > 255} [ return(r): r ]
+        set(i): {i + 1}
+    ]
+    set(r): n
+]
